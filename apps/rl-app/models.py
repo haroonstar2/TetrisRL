@@ -39,6 +39,11 @@ def encode_state(state: AgentState) -> list[float]:
     return flattened_board + current_encoding + next_encoding
 
 
+def encode_state_tensor(state: AgentState) -> torch.Tensor:
+    """Encode a state once as compact uint8 replay-buffer storage."""
+    return torch.tensor(encode_state(state), dtype=torch.uint8)
+
+
 # VERY IMPORTANT
 # The networks take binary board occupancy plus one-hot encodings for the
 # current and next pieces, and output one Q-value for each rotation/column pair.

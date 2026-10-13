@@ -3,6 +3,7 @@ Data models for the Tetris RL agent using Pydantic.
 Includes models for the current piece, game state, and action response.
 """
 
+from dataclasses import dataclass
 from pydantic import BaseModel
 from typing import List, Optional
 
@@ -24,12 +25,13 @@ class GameState(BaseModel):
     score: int
     gameOver: bool
 
-class PlacementResult(BaseModel):
+@dataclass(slots=True)
+class PlacementResult:
     cleared_board: List[List[int]]
-    board_before_clear: List[List[int]]
     lines_cleared: int
 
-class StepResult(BaseModel):
+@dataclass(slots=True)
+class StepResult:
     board: List[List[int]]
     reward: float
     done: bool

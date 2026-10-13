@@ -1,16 +1,33 @@
+"""Optimized DQN training loop for the Tetris environment."""
+
+from __future__ import annotations
+
 import random
+from collections import deque
 from pathlib import Path
+
 import torch
 import torch.nn as nn
 import torch.optim as optim
 
-from env import TetrisEnv, legal_action_indices
+from env import (
+    TetrisEnv,
+    legal_action_indices,
+    legal_action_mask,
+    legal_placements,
+)
+from models import (
+    NUM_ACTIONS,
+    STATE_FEATURES,
+    AgentState,
+    TetrisMLP,
+    encode_state,
+    encode_state_tensor,
+)
 from replay_buffer import ReplayBuffer
-from models import AgentState, TetrisMLP, encode_state
 from schemas import BOARD_WIDTH
 
 
-# Takes the action index (combination of rotation and column) and decodes it into seperate rotation and column.
 def decode_action(action_index: int) -> tuple[str, int, int]:
     rotation, column = divmod(action_index, BOARD_WIDTH)
     return "drop", rotation, column
@@ -18,265 +35,281 @@ def decode_action(action_index: int) -> tuple[str, int, int]:
 
 def get_random_action(
     state: AgentState,
+    legal_actions: list[int] | None = None,
 ) -> tuple[str, int, int]:
-    board, current_piece, _ = state
-    legal_actions = legal_action_indices(board, current_piece)
+    if legal_actions is None:
+        legal_actions = legal_action_indices(state[0], state[1])
     if not legal_actions:
         return "drop", 0, -1
     return decode_action(random.choice(legal_actions))
 
 
 def get_best_action(
-    state: AgentState, model: nn.Module
+    state: AgentState,
+    model: nn.Module,
+    legal_actions: list[int] | None = None,
+    encoded_state: torch.Tensor | None = None,
 ) -> tuple[str, int, int]:
-    """Choose the highest-valued legal rotation/column action for the state."""
-    board, current_piece, _ = state
-    legal_actions = legal_action_indices(board, current_piece)
+    """Choose the highest-valued legal rotation/column action."""
+    if legal_actions is None:
+        legal_actions = legal_action_indices(state[0], state[1])
     if not legal_actions:
         return "drop", 0, -1
 
     device = next(model.parameters()).device
-    state_tensor = torch.tensor(
-        [encode_state(state)],
-        dtype=torch.float32,
-        device=device,
-    )
+    if encoded_state is None:
+        state_tensor = torch.tensor(
+            [encode_state(state)], dtype=torch.float32, device=device
+        )
+    else:
+        state_tensor = encoded_state.to(device=device, dtype=torch.float32).unsqueeze(0)
 
     with torch.no_grad():
         q_values = model(state_tensor).squeeze(0)
         masked_q_values = torch.full_like(q_values, float("-inf"))
         masked_q_values[legal_actions] = q_values[legal_actions]
         action_index = int(masked_q_values.argmax().item())
-
     return decode_action(action_index)
 
 
-def _encode_batch(
-    states: tuple[AgentState, ...] | list[AgentState],
-    device: torch.device,
-) -> torch.Tensor:
-    return torch.tensor(
-        [encode_state(state) for state in states],
-        dtype=torch.float32,
-        device=device,
-    )
-
 def compute_loss(
-    batch: list[tuple],
+    batch: tuple[torch.Tensor, ...],
     model: nn.Module,
     target_model: nn.Module,
     gamma: float,
-    device: torch.device,
+    device: torch.device | None = None,
 ) -> torch.Tensor:
-    """Compute Bellman loss for selected actions."""
+    """Compute vectorized Bellman loss using cached next-action masks."""
+    del device  # The replay buffer has already placed the tensors on the device.
+    (
+        state_tensors,
+        next_state_tensors,
+        reward_tensors,
+        action_tensors,
+        done_tensors,
+        next_legal_masks,
+    ) = batch
 
-    states, next_states, rewards, actions, dones = zip(*batch)
-
-    state_tensors = _encode_batch(states, device)
-    next_state_tensors = _encode_batch(next_states, device)
-    reward_tensors = torch.tensor(rewards, dtype=torch.float32, device=device)
-    done_tensors = torch.tensor(dones, dtype=torch.float32, device=device)
-    action_tensors = torch.tensor(actions, dtype=torch.long, device=device)
-
-    q_values = model(state_tensors).gather(1, action_tensors.unsqueeze(1)).squeeze(1)
+    selected_q_values = (
+        model(state_tensors)
+        .gather(1, action_tensors.unsqueeze(1))
+        .squeeze(1)
+    )
 
     with torch.no_grad():
-        max_next_values = []
         next_q_values = target_model(next_state_tensors)
-        for index, (next_state, done) in enumerate(zip(next_states, dones)):
-            
-            if done:
-                max_next_values.append(0.0)
-                continue
-
-            next_board, next_piece, _ = next_state
-            legal_actions = legal_action_indices(next_board, next_piece)
-            
-            if not legal_actions:
-                max_next_values.append(0.0)
-                continue
-
-            masked_q_values = torch.full_like(next_q_values[index], float("-inf"))
-            masked_q_values[legal_actions] = next_q_values[index, legal_actions]
-            max_next_values.append(float(masked_q_values.max().item()))
-
-        max_next_q_values = torch.tensor(
-            max_next_values, dtype=torch.float32, device=device
+        masked_next_q_values = next_q_values.masked_fill(
+            ~next_legal_masks, float("-inf")
         )
-        target_q_values = reward_tensors + gamma * max_next_q_values * (1 - done_tensors)
+        has_legal_action = next_legal_masks.any(dim=1)
+        max_next_q_values = masked_next_q_values.max(dim=1).values
+        max_next_q_values = torch.where(
+            done_tensors | ~has_legal_action,
+            torch.zeros_like(max_next_q_values),
+            max_next_q_values,
+        )
+        target_q_values = reward_tensors + gamma * max_next_q_values
 
-    # return nn.SmoothL1Loss()(q_values, target_q_values)
-    return nn.MSELoss()(q_values, target_q_values)
+    return nn.MSELoss()(selected_q_values, target_q_values)
+
+
+def _save_weights(model: nn.Module, checkpoint_path: Path) -> None:
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(model.state_dict(), checkpoint_path)
+
 
 def train_tetris_agent(
     episodes: int = 30_000,
-    batch_size: int = 128,
+    batch_size: int = 256,
     checkpoint_path: Path | None = None,
     initial_checkpoint_path: Path | None = None,
     max_steps_per_episode: int = 5_000,
     epsilon_min: float = 0.01,
     epsilon_decay: float = 0.9995,
-) -> None:
-    """
-    Train the Tetris agent.
-    
-    The agent is trained using epsilon-greedy exploration.
-    The training loop updates the model using the Bellman equation and periodically evaluates the agent's performance.
-
-    Inputs:
-        episodes: Number of training episodes.
-        batch_size: Size of the mini-batch for optimization.
-        checkpoint_path: Path to save the model checkpoint.
-        initial_checkpoint_path: Path to load the initial model checkpoint.
-        evaluation_interval: Interval (in episodes) for evaluating the agent.
-        evaluation_episodes: Number of episodes for evaluation.
-        max_steps_per_episode: Maximum steps per episode.
-        epsilon_min: Minimum exploration rate.
-        epsilon_decay: Multiplicative decay applied after each episode.
-
-    Returns:
-        None
-    """
+    replay_capacity: int = 50_000,
+    learning_starts: int = 5_000,
+    train_frequency: int = 4,
+    checkpoint_every: int = 250,
+    log_every: int = 25,
+) -> tuple[nn.Module, dict[str, list[float]]]:
+    """Train the DQN and save periodic, interrupt-safe model checkpoints."""
     if not 0.0 <= epsilon_min <= 1.0:
         raise ValueError("epsilon_min must be between 0 and 1")
     if not 0.0 < epsilon_decay <= 1.0:
         raise ValueError("epsilon_decay must be greater than 0 and at most 1")
-    
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}")
+    if train_frequency < 1 or learning_starts < 0:
+        raise ValueError("train_frequency must be positive and learning_starts non-negative")
 
-    print("Parameters:")
-    print(f"  Episodes: {episodes}")
-    print(f"  Batch Size: {batch_size}")
-    print(f"  Max Steps per Episode: {max_steps_per_episode}")
-    print(f"  Epsilon Min: {epsilon_min}")
-    print(f"  Epsilon Decay: {epsilon_decay}")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    checkpoint_path = checkpoint_path or (
+        Path(__file__).resolve().parent / "models" / "tetris_checkpoint.pth"
+    )
+
+    print(f"Using device: {device}")
+    print(
+        "Parameters:\n"
+        f"  Episodes: {episodes}\n"
+        f"  Batch Size: {batch_size}\n"
+        f"  Replay Capacity: {replay_capacity}\n"
+        f"  Learning Starts: {learning_starts}\n"
+        f"  Train Frequency: {train_frequency}\n"
+        f"  Checkpoint Every: {checkpoint_every} episodes\n"
+        f"  Max Steps per Episode: {max_steps_per_episode}\n"
+        f"  Epsilon Min: {epsilon_min}\n"
+        f"  Epsilon Decay: {epsilon_decay}"
+    )
 
     model = TetrisMLP().to(device)
-
-    # Load the initial model checkpoint if provided
     if initial_checkpoint_path is not None:
         model.load_state_dict(
             torch.load(initial_checkpoint_path, map_location=device, weights_only=True)
         )
-    
+
     target_model = TetrisMLP().to(device)
     target_model.load_state_dict(model.state_dict())
     target_model.eval()
 
-    # optimizer = optim.RMSprop(model.parameters(), lr=1e-4, alpha=0.95)
     optimizer = optim.Adam(model.parameters(), lr=1e-4)
-    memory = ReplayBuffer(capacity=10_000)
+    memory = ReplayBuffer(
+        capacity=replay_capacity,
+        state_features=STATE_FEATURES,
+        num_actions=NUM_ACTIONS,
+    )
 
     gamma = 0.99
     target_update_steps = 1_000
-
     epsilon = 1.0
+    environment_steps = 0
     optimization_steps = 0
+    recent_piece_counts: deque[int] = deque(maxlen=100)
+    history: dict[str, list[float]] = {
+        "episode_score": [],
+        "episode_return": [],
+        "pieces": [],
+        "lines": [],
+        "loss": [],
+    }
 
     print("Starting training loop...")
-    for episode in range(episodes):
-        env = TetrisEnv()
-        state = env.reset()
-        env.current_piece = env._get_random_piece()
-        env.next_piece = env._get_random_piece()
-        done = False
+    try:
+        for episode in range(episodes):
+            env = TetrisEnv()
+            state = env.reset()
+            env.current_piece = env._get_random_piece()
+            env.next_piece = env._get_random_piece()
+            placements = legal_placements(state, env.current_piece)
 
-        episode_losses: list[float] = []
-        episode_reward = 0.0
-        episode_reward_total = 0.0
-        episode_lines = 0
-        episode_steps = 0
-        step_count = 0
+            episode_losses: list[float] = []
+            episode_return = 0.0
+            episode_lines = 0
+            episode_steps = 0
 
-        while not done and episode_steps < max_steps_per_episode:
-           
-            state_snapshot: AgentState = (
-                [row[:] for row in state],
-                env.current_piece.model_copy(deep=True),
-                env.next_piece.model_copy(deep=True),
-            )
+            while placements and episode_steps < max_steps_per_episode:
+                state_tuple: AgentState = (state, env.current_piece, env.next_piece)
+                encoded_state = encode_state_tensor(state_tuple)
+                legal_actions = list(placements)
 
-            legal_actions = legal_action_indices(
-                state_snapshot[0], state_snapshot[1]
-            )
-            if not legal_actions:
-                break
+                if random.random() < epsilon:
+                    action, rotation, column = get_random_action(
+                        state_tuple, legal_actions
+                    )
+                else:
+                    action, rotation, column = get_best_action(
+                        state_tuple,
+                        model,
+                        legal_actions,
+                        encoded_state,
+                    )
 
-            if random.random() < epsilon:
-                action, rotation, column = get_random_action(state_snapshot)
-            else:
-                action, rotation, column = get_best_action(state_snapshot, model)
-
-            # Extract the result of the chosen action from the environment.
-            step_result = env.step(action, rotation, column, step_count)
-            next_state = step_result.board
-            reward = step_result.reward
-            done = step_result.done
-            info = step_result.info
-
-            next_state_snapshot: AgentState = (
-                [row[:] for row in next_state],
-                env.current_piece.model_copy(deep=True),
-                env.next_piece.model_copy(deep=True),
-            )
-
-            action_index = rotation * BOARD_WIDTH + column
-
-            memory.push(
-                (
-                    state_snapshot,
-                    next_state_snapshot,
-                    reward,
-                    action_index,
-                    done,
+                action_index = rotation * BOARD_WIDTH + column
+                result = env.step(
+                    action,
+                    rotation,
+                    column,
+                    current_step=episode_steps,
+                    placement_result=placements[action_index],
                 )
+                state = result.board
+                next_state_tuple: AgentState = (
+                    state,
+                    env.current_piece,
+                    env.next_piece,
+                )
+                encoded_next_state = encode_state_tensor(next_state_tuple)
+
+                next_placements = (
+                    {} if result.done else legal_placements(state, env.current_piece)
+                )
+                next_mask = legal_action_mask(next_placements)
+                memory.push(
+                    (
+                        encoded_state,
+                        encoded_next_state,
+                        result.reward,
+                        action_index,
+                        result.done,
+                        next_mask,
+                    )
+                )
+
+                placements = next_placements
+                episode_return += result.reward
+                episode_lines += result.info["lines_cleared"]
+                episode_steps += 1
+                environment_steps += 1
+
+                if (
+                    len(memory) >= max(batch_size, learning_starts)
+                    and environment_steps % train_frequency == 0
+                ):
+                    batch = memory.sample(batch_size, device)
+                    loss = compute_loss(batch, model, target_model, gamma)
+                    optimizer.zero_grad(set_to_none=True)
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0)
+                    optimizer.step()
+
+                    optimization_steps += 1
+                    episode_losses.append(loss.item())
+                    if optimization_steps % target_update_steps == 0:
+                        target_model.load_state_dict(model.state_dict())
+
+            episode_score = max(0, episode_steps - 1)
+            average_loss = (
+                sum(episode_losses) / len(episode_losses)
+                if episode_losses
+                else float("nan")
             )
+            recent_piece_counts.append(episode_steps)
+            history["episode_score"].append(float(episode_score))
+            history["episode_return"].append(episode_return)
+            history["pieces"].append(float(episode_steps))
+            history["lines"].append(float(episode_lines))
+            history["loss"].append(average_loss)
 
-            state = next_state_snapshot[0]
-            episode_reward = reward
-            episode_reward_total += reward
-            episode_lines += info["lines_cleared"]
-            episode_steps += 1
-            step_count += 1
-
-            if len(memory) >= batch_size:
-                batch = memory.sample(batch_size)
-                loss = compute_loss(batch, model, target_model, gamma, device)
-                optimizer.zero_grad()
-                loss.backward()
-                nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0)
-                optimizer.step()
-
-                optimization_steps += 1
-                episode_losses.append(loss.item())
-
-                if optimization_steps % target_update_steps == 0:
-                    target_model.load_state_dict(model.state_dict())
-
-
-        average_loss = (
-            sum(episode_losses) / len(episode_losses) if episode_losses else None
-        )
-
-        if epsilon > epsilon_min:
             epsilon = max(epsilon_min, epsilon * epsilon_decay)
+            if episode == 0 or (episode + 1) % log_every == 0:
+                rolling_pieces = sum(recent_piece_counts) / len(recent_piece_counts)
+                loss_display = (
+                    f"{average_loss:.4f}" if episode_losses else "warming up"
+                )
+                print(
+                    f"Episode {episode + 1}/{episodes} | epsilon={epsilon:.4f} "
+                    f"| avg_loss={loss_display} | return={episode_return:.1f} "
+                    f"| score={episode_score} | lines={episode_lines} "
+                    f"| pieces={episode_steps} | rolling_pieces={rolling_pieces:.1f}"
+                )
 
-        loss_display = f"{average_loss:.4f}" if average_loss is not None else "warming up"
-        print(
-            f"Episode {episode + 1}/{episodes} "
-            f"| epsilon={epsilon:.4f} "
-            f"| avg_loss={loss_display} | cummulative_reward={episode_reward_total:.4f} | final_reward={episode_reward:.4f} | avg_reward={episode_reward_total/episode_steps if episode_steps > 0 else 0:.4f} "
-            f"| lines={episode_lines} | pieces={episode_steps}"
-        )
+            if checkpoint_every and (episode + 1) % checkpoint_every == 0:
+                _save_weights(model, checkpoint_path)
+                print(f"Checkpoint saved at episode {episode + 1}: {checkpoint_path}")
+    except KeyboardInterrupt:
+        print("Training interrupted; saving the latest model weights...")
+    finally:
+        _save_weights(model, checkpoint_path)
 
-    if checkpoint_path is None:
-        checkpoint_path = (
-            Path(__file__).resolve().parent / "models" / "tetris_checkpoint.pth"
-        )
-    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), checkpoint_path)
     print(f"Training completed. Saved checkpoint to {checkpoint_path}.")
+    return model, history
 
 
 if __name__ == "__main__":

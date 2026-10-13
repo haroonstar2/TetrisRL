@@ -1,108 +1,116 @@
-"""
-Tetris environment for reinforcement learning.
-- reset(): Resets the environment to the initial state and returns the initial observation.
-- step(action, rotation, column): Executes the given action in the environment and returns a tuple (next_state, reward, done, info).
-- render(): Renders the current state of the environment.
+"""Tetris environment and grouped hard-drop placement helpers."""
 
-"""
+from __future__ import annotations
+
 import random
+from typing import Optional
 
-from heuristics import evaluate_board
-from schemas import BOARD_WIDTH, BOARD_TOTAL_HEIGHT, CurrentPiece, PlacementResult, StepResult
-from typing import Optional, Tuple
+from schemas import (
+    BOARD_TOTAL_HEIGHT,
+    BOARD_WIDTH,
+    CurrentPiece,
+    PlacementResult,
+    StepResult,
+)
+
+SURVIVAL_REWARD = 1.0
+TERMINAL_PENALTY = -100.0
+NUM_ACTIONS = 4 * BOARD_WIDTH
 
 TETROMINOES: dict[str, dict[str, list[list[int]] | int]] = {
-  "I": {
-    "shape": [
-      [0, 0, 0, 0],
-      [1, 1, 1, 1],
-      [0, 0, 0, 0],
-      [0, 0, 0, 0],
-    ],
-    "color": 1,
-  },
-  "J": {
-    "shape": [
-      [2, 0, 0],
-      [2, 2, 2],
-      [0, 0, 0],
-    ],
-    "color": 2,
-  },
-  "L": {
-    "shape": [
-      [0, 0, 3],
-      [3, 3, 3],
-      [0, 0, 0],
-    ],
-    "color": 3,
-  },
-  "O": {
-    "shape": [
-      [4, 4],
-      [4, 4],
-    ],
-    "color": 4,
-  },
-  "S": {
-    "shape": [
-      [0, 5, 5],
-      [5, 5, 0],
-      [0, 0, 0],
-    ],
-    "color": 5,
-  },
-  "T": {
-    "shape": [
-      [0, 6, 0],
-      [6, 6, 6],
-      [0, 0, 0],
-    ],
-    "color": 6,
-  },
-  "Z": {
-    "shape": [
-      [7, 7, 0],
-      [0, 7, 7],
-      [0, 0, 0],
-    ],
-    "color": 7,
-  },
+    "I": {
+        "shape": [
+            [0, 0, 0, 0],
+            [1, 1, 1, 1],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        ],
+        "color": 1,
+    },
+    "J": {"shape": [[2, 0, 0], [2, 2, 2], [0, 0, 0]], "color": 2},
+    "L": {"shape": [[0, 0, 3], [3, 3, 3], [0, 0, 0]], "color": 3},
+    "O": {"shape": [[4, 4], [4, 4]], "color": 4},
+    "S": {"shape": [[0, 5, 5], [5, 5, 0], [0, 0, 0]], "color": 5},
+    "T": {"shape": [[0, 6, 0], [6, 6, 6], [0, 0, 0]], "color": 6},
+    "Z": {"shape": [[7, 7, 0], [0, 7, 7], [0, 0, 0]], "color": 7},
 }
 
-LINE_REWARDS = {lines: float(lines * lines) for lines in range(5)}
-STEP_REWARD = 1
+
+def _rotate_matrix(shape: list[list[int]]) -> list[list[int]]:
+    size = len(shape)
+
+    res = [[0] * size for _ in range(size)]
+    for row in range(size):
+        for column in range(size):
+            res[column][size - 1 - row] = shape[row][column]
+    return res
+
+
+
+def _trim_shape(shape: list[list[int]]) -> list[list[int]]:
+    """Trim empty borders while keeping action columns tied to occupied cells."""
+    occupied_rows = [index for index, row in enumerate(shape) if any(row)]
+
+    occupied_columns = []
+    for column in range(len(shape[0])):
+        if any(row[column] for row in shape):
+            occupied_columns.append(column)
+
+    occupied_columns = [
+        column
+        for column in range(len(shape[0]))
+        if any(row[column] for row in shape)
+    ]
+    if not occupied_rows or not occupied_columns:
+        return [row[:] for row in shape]
+
+    top, bottom = min(occupied_rows), max(occupied_rows)
+    left, right = min(occupied_columns), max(occupied_columns)
+    return [row[left : right + 1] for row in shape[top : bottom + 1]]
+
+
+def _build_rotation_frames(piece_shape: list[list[int]]) -> tuple[list[list[int]], ...]:
+    """Build four full DTET frames."""
+    # List of all four rotations, each a list of lists of ints. The first frame is the original shape.
+    rotations: list[list[list[int]]] = []
+    rotated = [row[:] for row in piece_shape]
+    for _ in range(4):
+        rotations.append([row[:] for row in rotated])
+        rotated = _rotate_matrix(rotated)
+    return tuple(rotations)
+
+
+# DTET exposes four offset-distinct frames for every piece except O.
+ROTATION_FRAMES = {
+    piece_type: _build_rotation_frames(piece["shape"])
+    for piece_type, piece in TETROMINOES.items()
+}
+ROTATION_SHAPES = {
+    piece_type: tuple(_trim_shape(frame) for frame in frames)
+    for piece_type, frames in ROTATION_FRAMES.items()
+}
+
+
+def valid_rotation_indices(piece_type: str) -> range:
+    return range(1) if piece_type == "O" else range(4)
 
 
 def _rotate_shape(piece_shape: list[list[int]], rotations: int) -> list[list[int]]:
     rotated = [row[:] for row in piece_shape]
-
-    n = len(piece_shape)
-
     for _ in range(rotations % 4):
-        new_rotated = [[0] * n for _ in range(n)]
-        for r in range(n):
-            for c in range(n):
-                new_rotated[c][n - 1 - r] = rotated[r][c]
-        rotated = new_rotated
+        rotated = _rotate_matrix(rotated)
+    return _trim_shape(rotated)
 
-    occupied_rows = [
-        row_index
-        for row_index, row in enumerate(rotated)
-        if any(cell != 0 for cell in row)
-    ]
-    occupied_columns = [
-        column_index
-        for column_index in range(len(rotated[0]))
-        if any(row[column_index] != 0 for row in rotated)
-    ]
 
-    if not occupied_rows or not occupied_columns:
-        return rotated
+def _piece_rotation_shape(piece: CurrentPiece, rotation: int) -> list[list[int]]:
+    """Return the shape of a piece after applying the specified rotation"""
+    cached = ROTATION_SHAPES.get(piece.type)
+    if cached is None:
+        return _rotate_shape(piece.shape, rotation)
+    if piece.type == "O":
+        return cached[0]
+    return cached[rotation % 4]
 
-    top, bottom = min(occupied_rows), max(occupied_rows)
-    left, right = min(occupied_columns), max(occupied_columns)
-    return [row[left:right + 1] for row in rotated[top:bottom + 1]]
 
 def _shape_collides(
     board: list[list[int]], shape: list[list[int]], column: int, row: int
@@ -123,12 +131,11 @@ def _shape_collides(
 def _simulate_placement(
     board: list[list[int]], piece: CurrentPiece, rotation: int, column: int
 ) -> Optional[PlacementResult]:
-    """Return (cleared board, board before clearing, lines) for a grouped action."""
-    shape = _rotate_shape(piece.shape, rotation)
+    """Return the result of a grouped hard drop, or None if spawn collides."""
+    shape = _piece_rotation_shape(piece, rotation)
     if _shape_collides(board, shape, column, 0):
         return None
 
-    # Find the row where the piece will land
     landing_row = 0
     while not _shape_collides(board, shape, column, landing_row + 1):
         landing_row += 1
@@ -136,169 +143,145 @@ def _simulate_placement(
     board_before_clear = [row[:] for row in board]
     for row_offset, shape_row in enumerate(shape):
         for column_offset, cell in enumerate(shape_row):
-            if cell != 0:
+            if cell:
                 board_before_clear[landing_row + row_offset][column + column_offset] = cell
 
-    remaining_rows = []
-
-    # Keep rows that are not completely filled
-    for row in board_before_clear:
-        if any(cell == 0 for cell in row):
-            remaining_rows.append(row[:])
-
+    remaining_rows = [
+        row[:] for row in board_before_clear if any(cell == 0 for cell in row)
+    ]
     lines_cleared = BOARD_TOTAL_HEIGHT - len(remaining_rows)
-
-    cleared_board = (
-        [[0 for _ in range(BOARD_WIDTH)] for _ in range(lines_cleared)]
-        + remaining_rows
-    )
+    cleared_board = [[0] * BOARD_WIDTH for _ in range(lines_cleared)] + remaining_rows
     return PlacementResult(
         cleared_board=cleared_board,
-        board_before_clear=board_before_clear,
         lines_cleared=lines_cleared,
     )
 
 
-def legal_action_indices(board: list[list[int]], piece: CurrentPiece) -> list[int]:
-    """Return the rotation/column action indices that can be placed legally."""
-    
-    res = []
-
-    for rotation in range(4):
+def legal_placements(
+    board: list[list[int]], piece: CurrentPiece
+) -> dict[int, PlacementResult]:
+    """Simulate every legal action once and retain its placement result."""
+    placements: dict[int, PlacementResult] = {}
+    for rotation in valid_rotation_indices(piece.type):
         for column in range(BOARD_WIDTH):
-            if _simulate_placement(board, piece, rotation, column) is not None:
-                res.append(rotation * BOARD_WIDTH + column)
-    
-    return res
+            result = _simulate_placement(board, piece, rotation, column)
+            if result is not None:
+                placements[rotation * BOARD_WIDTH + column] = result
+    return placements
+
+
+def legal_action_indices(board: list[list[int]], piece: CurrentPiece) -> list[int]:
+    return list(legal_placements(board, piece))
+
+def legal_action_mask(placements: dict[int, PlacementResult]) -> list[bool]:
+    mask = [False] * NUM_ACTIONS
+    for action_index in placements:
+        mask[action_index] = True
+    return mask
+
 
 class TetrisEnv:
     def __init__(self):
-
-        self.board = [[0 for _ in range(BOARD_WIDTH)] for _ in range(BOARD_TOTAL_HEIGHT)]
-        self.current_piece = None
-        self.next_piece = None
-        self.score = 0
-        self.done = False
-
         self.reset()
 
     def _get_random_piece(self) -> CurrentPiece:
-
-        piece_type = random.choice(list(TETROMINOES.keys()))
-        tetromino = TETROMINOES[piece_type]
-        start_x = (BOARD_WIDTH - len(tetromino["shape"][0])) // 2
-        start_y = 0
-
+        piece_type = random.choice(list(TETROMINOES))
+        shape = TETROMINOES[piece_type]["shape"]
         return CurrentPiece(
-          type=piece_type,
-          shape=[row[:] for row in tetromino["shape"]],
-          x=start_x,
-          y=start_y,
+            type=piece_type,
+            shape=[row[:] for row in shape],
+            x=(BOARD_WIDTH - len(shape[0])) // 2,
+            y=0,
         )
 
     def reset(self) -> list[list[int]]:
-        self.board = [[0 for _ in range(BOARD_WIDTH)] for _ in range(BOARD_TOTAL_HEIGHT)]
-        self.current_piece = None
-        self.next_piece = None
+        self.board = [[0] * BOARD_WIDTH for _ in range(BOARD_TOTAL_HEIGHT)]
+        self.current_piece: Optional[CurrentPiece] = None
+        self.next_piece: Optional[CurrentPiece] = None
         self.score = 0
         self.done = False
         return self.board
 
-    def step(self, action: str, rotation: int, column: int, current_step: int) -> StepResult:
-      """
-      Perform a step in the Tetris environment based on the given action, rotation, and column.
+    def step(
+        self,
+        action: str,
+        rotation: int,
+        column: int,
+        current_step: int = 0,
+        placement_result: Optional[PlacementResult] = None,
+    ) -> StepResult:
+        """Apply a grouped hard drop using a cached result when supplied."""
 
-      Args:
-          action (str): The action to perform ("drop" is the only supported action).
-          rotation (int): The number of 90-degree clockwise rotations to apply to the current piece.
-          column (int): The target column to place the piece.
+        if self.done:
+            return StepResult(
+                board=self.board,
+                reward=0.0,
+                done=True,
+                info={"lines_cleared": 0, "reason": "already_done"},
+            )
 
-      Returns:
-          StepResult: The updated board, reward, terminal flag, and step metadata.
-      """
-      if self.done:
-        print("Game is already over.")
-        return StepResult(
-          board=self.board,
-          reward=0,
-          done=True,
-          info={"lines_cleared": 0},
+        if self.current_piece is None:
+            self.current_piece = self._get_random_piece()
+        if self.next_piece is None:
+            self.next_piece = self._get_random_piece()
+
+        if action != "drop":
+            return StepResult(
+                board=self.board,
+                reward=0.0,
+                done=False,
+                info={"lines_cleared": 0, "reason": "unsupported_action"},
+            )
+
+        if column < 0 or column >= BOARD_WIDTH:
+            self.done = True
+            return StepResult(
+                board=self.board,
+                reward=TERMINAL_PENALTY,
+                done=True,
+                info={"lines_cleared": 0, "reason": "invalid_column"},
+            )
+
+        rotation = 0 if self.current_piece.type == "O" else rotation % 4
+
+        result = placement_result or _simulate_placement(
+            self.board, self.current_piece, rotation, column
         )
 
-      # Make sure to set the pieces if they are not already set
-      if self.current_piece is None:
-        self.current_piece = self._get_random_piece()
+        if result is None:
+            self.done = True
+            return StepResult(
+                board=self.board,
+                reward=TERMINAL_PENALTY,
+                done=True,
+                info={"lines_cleared": 0, "reason": "spawn_collision"},
+            )
 
-      if self.next_piece is None:
+        self.board = result.cleared_board
+        self.current_piece = self.next_piece
         self.next_piece = self._get_random_piece()
 
-      # Ignore any action that is not "drop"
-      if action != "drop":
-        print(f"Ignoring unsupported action: {action}")
-        return StepResult(
-          board=self.board,
-          reward=0,
-          done=self.done,
-          info={"lines_cleared": 0},
+        spawn_shape = _piece_rotation_shape(self.current_piece, 0)
+
+        self.done = _shape_collides(
+            self.board,
+            spawn_shape,
+            self.current_piece.x,
+            self.current_piece.y,
         )
+        
+        reward = TERMINAL_PENALTY if self.done else SURVIVAL_REWARD
 
-      if column < 0 or column >= BOARD_WIDTH:
-        print("Invalid column specified.")
-        self.done = True
         return StepResult(
-          board=self.board,
-          reward=-100,
-          done=True,
-          info={"lines_cleared": 0, "reason": "invalid_column"},
+            board=self.board,
+            reward=reward,
+            done=self.done,
+            info={
+                "lines_cleared": result.lines_cleared,
+                "reward": reward,
+                "episode_score": current_step,
+            },
         )
-
-      # Simulate the placement of the current piece on the board
-      result = _simulate_placement(self.board, self.current_piece, rotation % 4, column)
-
-      if result is None:
-        print("\033[1;31mCollision occurred at spawn.\033[0m")
-        self.done = True
-        return StepResult(
-          board=self.board,
-          reward=-100,
-          done=True,
-          info={"lines_cleared": 0, "reason": "spawn_collision"},
-        )
-
-      # Calculate the fitness of the board before and after the placement
-      # previous_fitness = evaluate_board(self.board)
-
-      next_board = result.cleared_board
-      lines_cleared = result.lines_cleared
-
-      # reward = (evaluate_board(next_board, lines_cleared) - previous_fitness) + LINE_REWARDS[lines_cleared]
-      reward = current_step
-
-      self.board = next_board
-
-      # Update the current and next pieces, and check if the game is done
-      self.current_piece = self.next_piece
-      self.next_piece = self._get_random_piece()
-      self.done = _shape_collides(
-        self.board,
-        self.current_piece.shape,
-        self.current_piece.x,
-        self.current_piece.y,
-      )
-
-      if self.done:
-        reward = -100
-        # reward -= -100
-
-      return StepResult(
-        board=self.board,
-        reward=reward,
-        done=self.done,
-        info={
-          "lines_cleared": lines_cleared,
-          "reward": reward,
-        }
-      )
 
     def render(self) -> None:
         for row in self.board:

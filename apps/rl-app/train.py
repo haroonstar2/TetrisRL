@@ -109,13 +109,13 @@ def compute_loss(
     return nn.MSELoss()(q_values, target_q_values)
 
 def train_tetris_agent(
-    episodes: int = 500,
+    episodes: int = 30_000,
     batch_size: int = 128,
     checkpoint_path: Path | None = None,
     initial_checkpoint_path: Path | None = None,
     max_steps_per_episode: int = 5_000,
     epsilon_min: float = 0.01,
-    epsilon_decay: float = 0.995,
+    epsilon_decay: float = 0.9995,
 ) -> None:
     """
     Train the Tetris agent.
@@ -144,6 +144,13 @@ def train_tetris_agent(
     
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
+
+    print("Parameters:")
+    print(f"  Episodes: {episodes}")
+    print(f"  Batch Size: {batch_size}")
+    print(f"  Max Steps per Episode: {max_steps_per_episode}")
+    print(f"  Epsilon Min: {epsilon_min}")
+    print(f"  Epsilon Decay: {epsilon_decay}")
 
     model = TetrisMLP().to(device)
 
@@ -177,6 +184,7 @@ def train_tetris_agent(
 
         episode_losses: list[float] = []
         episode_reward = 0.0
+        episode_reward_total = 0.0
         episode_lines = 0
         episode_steps = 0
         step_count = 0
@@ -226,7 +234,8 @@ def train_tetris_agent(
             )
 
             state = next_state_snapshot[0]
-            episode_reward += reward
+            episode_reward = reward
+            episode_reward_total += reward
             episode_lines += info["lines_cleared"]
             episode_steps += 1
             step_count += 1
@@ -257,7 +266,7 @@ def train_tetris_agent(
         print(
             f"Episode {episode + 1}/{episodes} "
             f"| epsilon={epsilon:.4f} "
-            f"| avg_loss={loss_display} | reward={episode_reward:.4f} | avg_reward={episode_reward/episode_steps if episode_steps > 0 else 0:.4f} "
+            f"| avg_loss={loss_display} | cummulative_reward={episode_reward_total:.4f} | final_reward={episode_reward:.4f} | avg_reward={episode_reward_total/episode_steps if episode_steps > 0 else 0:.4f} "
             f"| lines={episode_lines} | pieces={episode_steps}"
         )
 
@@ -267,7 +276,7 @@ def train_tetris_agent(
         )
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(model.state_dict(), checkpoint_path)
-    print(f"Training completed. Saved checkpoint to {checkpoint_path}")
+    print(f"Training completed. Saved checkpoint to {checkpoint_path}.")
 
 
 if __name__ == "__main__":

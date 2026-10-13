@@ -12,6 +12,7 @@ app = FastAPI(title="Tetris RL Skeleton Service")
 # Load trained weights once on startup
 model = TetrisMLP()
 checkpoint_path = Path(__file__).resolve().parent / "models" / "tetris_checkpoint.pth"
+# checkpoint_path = Path(__file__).resolve().parent / "models" / "die_quickly_model"
 if checkpoint_path.exists():
     try:
         model.load_state_dict(

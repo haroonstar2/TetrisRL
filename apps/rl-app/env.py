@@ -234,6 +234,7 @@ class TetrisEnv:
 
       # Ignore any action that is not "drop"
       if action != "drop":
+        print(f"Ignoring unsupported action: {action}")
         return StepResult(
           board=self.board,
           reward=0,
@@ -246,7 +247,7 @@ class TetrisEnv:
         self.done = True
         return StepResult(
           board=self.board,
-          reward=0,
+          reward=-100,
           done=True,
           info={"lines_cleared": 0, "reason": "invalid_column"},
         )
@@ -259,20 +260,19 @@ class TetrisEnv:
         self.done = True
         return StepResult(
           board=self.board,
-          reward=0,
+          reward=-100,
           done=True,
           info={"lines_cleared": 0, "reason": "spawn_collision"},
         )
 
       # Calculate the fitness of the board before and after the placement
-      previous_fitness = evaluate_board(self.board)
+      # previous_fitness = evaluate_board(self.board)
+
       next_board = result.cleared_board
       lines_cleared = result.lines_cleared
 
-      reward = (evaluate_board(next_board, lines_cleared) - previous_fitness) + LINE_REWARDS[lines_cleared]
-
-      if self.done:
-        reward = -10
+      # reward = (evaluate_board(next_board, lines_cleared) - previous_fitness) + LINE_REWARDS[lines_cleared]
+      reward = current_step
 
       self.board = next_board
 
@@ -285,6 +285,10 @@ class TetrisEnv:
         self.current_piece.x,
         self.current_piece.y,
       )
+
+      if self.done:
+        reward = -100
+        # reward -= -100
 
       return StepResult(
         board=self.board,

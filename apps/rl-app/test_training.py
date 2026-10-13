@@ -2,11 +2,10 @@ import torch
 import torch.nn as nn
 
 from env import (
-    STEP_PENALTY,
-    TERMINAL_PENALTY,
     TETROMINOES,
     TetrisEnv,
     _rotate_shape,
+    _simulate_placement,
     legal_action_indices,
 )
 from models import TetrisMLP, encode_state
@@ -106,7 +105,7 @@ def test_loss_trains_the_selected_action_value():
     transition = (state, state, 1.0, 7, True)
 
     initial_loss = compute_loss([transition], model, target_model, 0.9, torch.device("cpu"))
-    assert torch.isclose(initial_loss, torch.tensor(0.5))
+    assert torch.isclose(initial_loss, torch.tensor(1.0))
 
     with torch.no_grad():
         model.value.fill_(1.0)
@@ -114,46 +113,55 @@ def test_loss_trains_the_selected_action_value():
     assert torch.isclose(selected_loss, torch.tensor(0.0))
 
 
-def test_environment_distinguishes_no_clear_and_invalid_terminal_moves():
-    env = TetrisEnv(reward_mode="game")
+def test_environment_uses_zero_indexed_step_as_reward():
+    env = TetrisEnv()
     env.current_piece = make_piece()
     env.next_piece = make_piece("T")
 
-    result = env.step("drop", 0, 0)
-    assert result.reward == STEP_PENALTY
+    result = env.step("drop", 0, 0, current_step=19)
+
+    assert result.reward == 19
     assert not result.done
     assert result.info["lines_cleared"] == 0
 
-    invalid_env = TetrisEnv(reward_mode="game")
+
+def test_invalid_column_ends_game_with_terminal_penalty():
+    invalid_env = TetrisEnv()
     invalid_env.current_piece = make_piece()
-    result = invalid_env.step("drop", 0, 10)
-    assert result.reward == TERMINAL_PENALTY
+    invalid_env.next_piece = make_piece("T")
+
+    result = invalid_env.step("drop", 0, 10, current_step=19)
+
+    assert result.reward == -100
     assert result.done
     assert result.info["reason"] == "invalid_column"
 
 
-def test_heuristic_reward_is_dense_without_a_line_clear():
-    env = TetrisEnv(reward_mode="heuristic")
-    env.current_piece = make_piece()
-    env.next_piece = make_piece("T")
-
-    result = env.step("drop", 0, 0)
-
-    assert result.reward != 0.0
-    assert not result.done
-    assert result.info["lines_cleared"] == 0
-
-
-def test_heuristic_reward_is_positive_for_a_line_clear():
-    env = TetrisEnv(reward_mode="heuristic")
-    env.board[-1][:8] = [1] * 8
+def test_spawn_overlap_returns_none_and_terminal_penalty():
+    env = TetrisEnv()
+    env.board[0][0] = 1
     env.current_piece = make_piece("O")
     env.next_piece = make_piece("T")
 
-    result = env.step("drop", 0, 8)
+    placement = _simulate_placement(env.board, env.current_piece, 0, 0)
+    result = env.step("drop", 0, 0, current_step=19)
 
-    assert result.reward > 0.0
-    assert result.info["lines_cleared"] == 1
+    assert placement is None
+    assert result.reward == -100
+    assert result.done
+    assert result.info["reason"] == "spawn_collision"
+
+
+def test_next_piece_spawn_overlap_overrides_step_reward():
+    env = TetrisEnv()
+    env.current_piece = make_piece("O")
+    env.next_piece = make_piece("O")
+    env.board[0][env.next_piece.x] = 1
+
+    result = env.step("drop", 0, 8, current_step=19)
+
+    assert result.reward == -100
+    assert result.done
 
 
 def test_legal_actions_include_each_valid_rotation_and_column():

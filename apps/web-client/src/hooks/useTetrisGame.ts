@@ -13,7 +13,31 @@ import {
   BOARD_TOTAL_HEIGHT,
   BOARD_BUFFER_HEIGHT,
   Piece,
+  PieceType,
+  TETROMINOES,
+  placementActionFromPiece,
 } from "../lib/tetris";
+
+const DEMONSTRATION_STORAGE_KEY = "tetris-rl-demonstrations-v1";
+const MAX_STORED_DEMONSTRATIONS = 10_000;
+
+interface DemonstrationSample {
+  grid: number[][];
+  currentPiece: Piece;
+  nextPiece: Piece;
+  rotation: number;
+  column: number;
+}
+
+function canonicalPiece(type: PieceType): Piece {
+  const shape = TETROMINOES[type].shape.map((row) => [...row]);
+  return {
+    type,
+    shape,
+    x: Math.floor((BOARD_WIDTH - shape[0].length) / 2),
+    y: 0,
+  };
+}
 
 export function useTetrisGame() {
   const [grid, setGrid] = useState<number[][]>(createEmptyGrid());
@@ -28,6 +52,8 @@ export function useTetrisGame() {
   const [isPaused, setIsPaused] = useState<boolean>(false);
   const [mode, setMode] = useState<"user" | "ai">("user");
   const [tickRate, setTickRate] = useState<number>(500);
+  const [demonstrationCount, setDemonstrationCount] = useState(0);
+  const demonstrationsRef = useRef<DemonstrationSample[]>([]);
 
   const gridRef = useRef(grid);
   gridRef.current = grid;
@@ -43,6 +69,72 @@ export function useTetrisGame() {
 
   const backendUrl =
     process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:3001";
+
+  useEffect(() => {
+    try {
+      const stored = JSON.parse(
+        localStorage.getItem(DEMONSTRATION_STORAGE_KEY) || "[]",
+      );
+      if (Array.isArray(stored)) {
+        demonstrationsRef.current = stored;
+        setDemonstrationCount(stored.length);
+      }
+    } catch {
+      localStorage.removeItem(DEMONSTRATION_STORAGE_KEY);
+    }
+  }, []);
+
+  const recordPlacement = useCallback((piece: Piece, board: number[][]) => {
+    const next = nextPieceRef.current;
+    if (modeRef.current !== "user" || !next) return;
+    const action = placementActionFromPiece(piece);
+    const sample: DemonstrationSample = {
+      grid: board.map((row) => [...row]),
+      currentPiece: canonicalPiece(piece.type),
+      nextPiece: canonicalPiece(next.type),
+      rotation: action.rotation,
+      column: action.column,
+    };
+    const samples = [...demonstrationsRef.current, sample].slice(
+      -MAX_STORED_DEMONSTRATIONS,
+    );
+    demonstrationsRef.current = samples;
+    setDemonstrationCount(samples.length);
+    try {
+      localStorage.setItem(DEMONSTRATION_STORAGE_KEY, JSON.stringify(samples));
+    } catch {
+      // A full/disabled localStorage should not interrupt the game.
+    }
+  }, []);
+
+  const downloadDemonstrations = useCallback(() => {
+    const blob = new Blob(
+      [
+        JSON.stringify(
+          {
+            version: 1,
+            exportedAt: new Date().toISOString(),
+            samples: demonstrationsRef.current,
+          },
+          null,
+          2,
+        ),
+      ],
+      { type: "application/json" },
+    );
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "tetris-demonstrations.json";
+    link.click();
+    URL.revokeObjectURL(url);
+  }, []);
+
+  const clearDemonstrations = useCallback(() => {
+    demonstrationsRef.current = [];
+    setDemonstrationCount(0);
+    localStorage.removeItem(DEMONSTRATION_STORAGE_KEY);
+  }, []);
 
   const spawnPiece = useCallback((currentGrid: number[][]): boolean => {
     const newPiece = nextPieceRef.current || getRandomPiece();
@@ -112,6 +204,7 @@ export function useTetrisGame() {
 
   const lockPieceAndSpawnNext = useCallback(() => {
     if (!currentPieceRef.current) return;
+    recordPlacement(currentPieceRef.current, gridRef.current);
     const merged = mergePieceToGrid(gridRef.current, currentPieceRef.current);
     const { newGrid, linesCleared } = clearLines(merged);
 
@@ -122,7 +215,7 @@ export function useTetrisGame() {
     }
 
     spawnPiece(newGrid);
-  }, [spawnPiece]);
+  }, [recordPlacement, spawnPiece]);
 
   const dropPiece = useCallback(() => {
     if (!currentPieceRef.current || gameOverRef.current) return;
@@ -143,6 +236,7 @@ export function useTetrisGame() {
       ...currentPieceRef.current,
       y: currentPieceRef.current.y + dy,
     };
+    recordPlacement(droppedPiece, gridRef.current);
     const merged = mergePieceToGrid(gridRef.current, droppedPiece);
     const { newGrid, linesCleared } = clearLines(merged);
     setGrid(newGrid);
@@ -151,7 +245,7 @@ export function useTetrisGame() {
       setScore((prev) => prev + calculateScore(linesCleared));
     }
     spawnPiece(newGrid);
-  }, [spawnPiece]);
+  }, [recordPlacement, spawnPiece]);
 
   // Keyboard input listener
   useEffect(() => {
@@ -390,6 +484,9 @@ export function useTetrisGame() {
     setTickRate,
     startGame,
     togglePause,
+    demonstrationCount,
+    downloadDemonstrations,
+    clearDemonstrations,
     displayGrid,
   };
 }

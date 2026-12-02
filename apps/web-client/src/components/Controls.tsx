@@ -1,4 +1,12 @@
-export default function Controls() {
+export default function Controls({
+  demonstrationCount,
+  downloadDemonstrations,
+  clearDemonstrations,
+}: {
+  demonstrationCount: number;
+  downloadDemonstrations: () => void;
+  clearDemonstrations: () => void;
+}) {
   return (
     <div
       style={{
@@ -43,6 +51,35 @@ export default function Controls() {
           <b>Space:</b> Hard Drop
         </li>
       </ul>
+      <div
+        style={{
+          borderTop: "1px solid #475569",
+          marginTop: "1rem",
+          paddingTop: "0.75rem",
+        }}
+      >
+        <div style={{ color: "#cbd5e1", marginBottom: "0.5rem" }}>
+          Saved placements: <b>{demonstrationCount}</b>
+        </div>
+        <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            onClick={downloadDemonstrations}
+            disabled={demonstrationCount === 0}
+            style={{ padding: "0.35rem 0.6rem", cursor: "pointer" }}
+          >
+            Download data
+          </button>
+          <button
+            type="button"
+            onClick={clearDemonstrations}
+            disabled={demonstrationCount === 0}
+            style={{ padding: "0.35rem 0.6rem", cursor: "pointer" }}
+          >
+            Clear
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

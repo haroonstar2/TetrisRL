@@ -9,6 +9,8 @@ import {
   BOARD_TOTAL_HEIGHT,
   BOARD_WIDTH,
   Piece,
+  TETROMINOES,
+  placementActionFromPiece,
 } from './tetris';
 
 describe('Tetris Logic Unit Tests', () => {
@@ -109,5 +111,24 @@ describe('Tetris Logic Unit Tests', () => {
     expect(calculateScore(3)).toBe(500);
     expect(calculateScore(4)).toBe(800);
     expect(calculateScore(0)).toBe(0);
+  });
+
+  it('converts a padded player piece to the grouped agent action', () => {
+    const rotated = rotateMatrix(TETROMINOES.I.shape);
+    // The rotated 4x4 matrix has two empty columns before the occupied cells.
+    const piece: Piece = { type: 'I', shape: rotated, x: 7, y: 12 };
+
+    expect(placementActionFromPiece(piece)).toEqual({ rotation: 1, column: 9 });
+  });
+
+  it('accounts for empty columns in a rotated player matrix', () => {
+    const piece: Piece = {
+      type: 'T',
+      shape: rotateMatrix(TETROMINOES.T.shape),
+      x: 2,
+      y: 10,
+    };
+
+    expect(placementActionFromPiece(piece)).toEqual({ rotation: 1, column: 3 });
   });
 });

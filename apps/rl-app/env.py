@@ -71,7 +71,8 @@ TETROMINOES: dict[str, dict[str, list[list[int]] | int]] = {
 }
 
 LINE_REWARDS = {lines: float(lines * lines) for lines in range(5)}
-STEP_REWARD = 1
+STEP_PENALTY = -0.01
+TERMINAL_PENALTY = -10.0
 
 
 def _rotate_shape(piece_shape: list[list[int]], rotations: int) -> list[list[int]]:
@@ -172,7 +173,11 @@ def legal_action_indices(board: list[list[int]], piece: CurrentPiece) -> list[in
     return res
 
 class TetrisEnv:
-    def __init__(self):
+    def __init__(self, reward_mode: str = "heuristic"):
+
+        if reward_mode not in {"game", "heuristic"}:
+            raise ValueError("reward_mode must be 'game' or 'heuristic'")
+        self.reward_mode = reward_mode
 
         self.board = [[0 for _ in range(BOARD_WIDTH)] for _ in range(BOARD_TOTAL_HEIGHT)]
         self.current_piece = None
@@ -204,7 +209,13 @@ class TetrisEnv:
         self.done = False
         return self.board
 
-    def step(self, action: str, rotation: int, column: int, current_step: int) -> StepResult:
+    def step(
+        self,
+        action: str,
+        rotation: int,
+        column: int,
+        current_step: int | None = None,
+    ) -> StepResult:
       """
       Perform a step in the Tetris environment based on the given action, rotation, and column.
 
@@ -220,7 +231,7 @@ class TetrisEnv:
         print("Game is already over.")
         return StepResult(
           board=self.board,
-          reward=0,
+          reward=TERMINAL_PENALTY,
           done=True,
           info={"lines_cleared": 0},
         )
@@ -246,7 +257,7 @@ class TetrisEnv:
         self.done = True
         return StepResult(
           board=self.board,
-          reward=0,
+          reward=TERMINAL_PENALTY,
           done=True,
           info={"lines_cleared": 0, "reason": "invalid_column"},
         )
@@ -259,7 +270,7 @@ class TetrisEnv:
         self.done = True
         return StepResult(
           board=self.board,
-          reward=0,
+          reward=TERMINAL_PENALTY,
           done=True,
           info={"lines_cleared": 0, "reason": "spawn_collision"},
         )
@@ -269,10 +280,12 @@ class TetrisEnv:
       next_board = result.cleared_board
       lines_cleared = result.lines_cleared
 
-      reward = (evaluate_board(next_board, lines_cleared) - previous_fitness) + LINE_REWARDS[lines_cleared]
-
-      if self.done:
-        reward = -10
+      if self.reward_mode == "heuristic":
+        reward = (
+          evaluate_board(next_board, lines_cleared) - previous_fitness
+        ) + LINE_REWARDS[lines_cleared]
+      else:
+        reward = LINE_REWARDS[lines_cleared] if lines_cleared else STEP_PENALTY
 
       self.board = next_board
 
@@ -285,6 +298,8 @@ class TetrisEnv:
         self.current_piece.x,
         self.current_piece.y,
       )
+      if self.done:
+        reward = TERMINAL_PENALTY
 
       return StepResult(
         board=self.board,

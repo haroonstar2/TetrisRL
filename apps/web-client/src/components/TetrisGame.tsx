@@ -25,6 +25,9 @@ export default function TetrisGame() {
     setTickRate,
     startGame,
     togglePause,
+    demonstrationCount,
+    downloadDemonstrations,
+    clearDemonstrations,
     displayGrid,
   } = useTetrisGame();
 
@@ -156,7 +159,11 @@ export default function TetrisGame() {
             mode={mode}
             nextPiece={nextPiece}
           />
-          <Controls />
+          <Controls
+            demonstrationCount={demonstrationCount}
+            downloadDemonstrations={downloadDemonstrations}
+            clearDemonstrations={clearDemonstrations}
+          />
         </div>
       </div>
     </div>

@@ -105,8 +105,7 @@ def compute_loss(
         )
         target_q_values = reward_tensors + gamma * max_next_q_values * (1 - done_tensors)
 
-    # return nn.SmoothL1Loss()(q_values, target_q_values)
-    return nn.MSELoss()(q_values, target_q_values)
+    return nn.SmoothL1Loss()(q_values, target_q_values)
 
 def train_tetris_agent(
     episodes: int = 500,

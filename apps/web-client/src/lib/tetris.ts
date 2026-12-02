@@ -12,6 +12,11 @@ export interface Piece {
   y: number;
 }
 
+export interface PlacementAction {
+  rotation: number;
+  column: number;
+}
+
 export const TETROMINOES: Record<PieceType, { shape: number[][]; color: number }> = {
   I: {
     shape: [
@@ -137,6 +142,51 @@ export function rotateMatrix(matrix: number[][]): number[][] {
     }
   }
   return result;
+}
+
+function trimShape(shape: number[][]): { shape: number[][]; left: number } {
+  const occupiedRows = shape
+    .map((row, index) => (row.some((cell) => cell !== 0) ? index : -1))
+    .filter((index) => index >= 0);
+  const occupiedColumns = shape[0]
+    .map((_, column) =>
+      shape.some((row) => row[column] !== 0) ? column : -1,
+    )
+    .filter((column) => column >= 0);
+  if (occupiedRows.length === 0 || occupiedColumns.length === 0) {
+    throw new Error("Cannot create an action from an empty piece");
+  }
+  const top = Math.min(...occupiedRows);
+  const bottom = Math.max(...occupiedRows);
+  const left = Math.min(...occupiedColumns);
+  const right = Math.max(...occupiedColumns);
+  return {
+    shape: shape.slice(top, bottom + 1).map((row) => row.slice(left, right + 1)),
+    left,
+  };
+}
+
+function sameOccupiedShape(left: number[][], right: number[][]): boolean {
+  return (
+    left.length === right.length &&
+    left[0].length === right[0].length &&
+    left.every((row, r) =>
+      row.every((cell, c) => (cell !== 0) === (right[r][c] !== 0)),
+    )
+  );
+}
+
+/** Convert the player's current matrix/position into the agent's grouped action. */
+export function placementActionFromPiece(piece: Piece): PlacementAction {
+  const placed = trimShape(piece.shape);
+  let candidate = TETROMINOES[piece.type].shape.map((row) => [...row]);
+  for (let rotation = 0; rotation < 4; rotation++) {
+    if (sameOccupiedShape(trimShape(candidate).shape, placed.shape)) {
+      return { rotation, column: piece.x + placed.left };
+    }
+    candidate = rotateMatrix(candidate);
+  }
+  throw new Error(`Piece shape does not match its type: ${piece.type}`);
 }
 
 export function mergePieceToGrid(grid: number[][], piece: Piece): number[][] {

@@ -139,6 +139,23 @@ export function rotateMatrix(matrix: number[][]): number[][] {
   return result;
 }
 
+export function trimShape(shape: number[][]): number[][] {
+  const occupiedRows = shape
+    .map((row, index) => (row.some((cell) => cell !== 0) ? index : -1))
+    .filter((index) => index >= 0);
+  const occupiedColumns = shape[0]
+    .map((_, index) => (shape.some((row) => row[index] !== 0) ? index : -1))
+    .filter((index) => index >= 0);
+
+  if (occupiedRows.length === 0 || occupiedColumns.length === 0) return shape;
+
+  const top = occupiedRows[0];
+  const bottom = occupiedRows[occupiedRows.length - 1];
+  const left = occupiedColumns[0];
+  const right = occupiedColumns[occupiedColumns.length - 1];
+  return shape.slice(top, bottom + 1).map((row) => row.slice(left, right + 1));
+}
+
 export function mergePieceToGrid(grid: number[][], piece: Piece): number[][] {
   const newGrid = grid.map((row) => [...row]);
   for (let r = 0; r < piece.shape.length; r++) {

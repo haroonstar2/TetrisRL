@@ -22,6 +22,7 @@ export default function TetrisGame() {
     mode,
     setMode,
     tickRate,
+    aiError,
     setTickRate,
     startGame,
     togglePause,
@@ -61,6 +62,9 @@ export default function TetrisGame() {
           tickRate={tickRate}
           setTickRate={setTickRate}
         />
+        {gameStarted && mode === "ai" && aiError && (
+          <p role="alert" style={{ color: "#fca5a5" }}>{aiError}</p>
+        )}
       </div>
 
       {/* Main Content Area */}

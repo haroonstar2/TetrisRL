@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import heuristics
 from typing import Optional
 
 from schemas import (
@@ -92,7 +93,11 @@ ROTATION_SHAPES = {
 
 
 def valid_rotation_indices(piece_type: str) -> range:
-    return range(1) if piece_type == "O" else range(4)
+
+    if piece_type == "O":
+        return range(1)
+
+    return range(4)
 
 
 def _rotate_shape(piece_shape: list[list[int]], rotations: int) -> list[list[int]]:
@@ -115,12 +120,14 @@ def _piece_rotation_shape(piece: CurrentPiece, rotation: int) -> list[list[int]]
 def _shape_collides(
     board: list[list[int]], shape: list[list[int]], column: int, row: int
 ) -> bool:
+    """Check if a shape collides with the board at the specified position."""
     for row_offset, shape_row in enumerate(shape):
         for column_offset, cell in enumerate(shape_row):
             if cell == 0:
                 continue
             target_x = column + column_offset
             target_y = row + row_offset
+            
             if target_x < 0 or target_x >= BOARD_WIDTH or target_y >= BOARD_TOTAL_HEIGHT:
                 return True
             if target_y >= 0 and board[target_y][target_x] != 0:
@@ -132,6 +139,7 @@ def _simulate_placement(
     board: list[list[int]], piece: CurrentPiece, rotation: int, column: int
 ) -> Optional[PlacementResult]:
     """Return the result of a grouped hard drop, or None if spawn collides."""
+    
     shape = _piece_rotation_shape(piece, rotation)
     if _shape_collides(board, shape, column, 0):
         return None
@@ -146,11 +154,14 @@ def _simulate_placement(
             if cell:
                 board_before_clear[landing_row + row_offset][column + column_offset] = cell
 
-    remaining_rows = [
-        row[:] for row in board_before_clear if any(cell == 0 for cell in row)
-    ]
+    remaining_rows = []
+    for row in board_before_clear:
+        if any(cell == 0 for cell in row):
+            remaining_rows.append(row[:])
+
     lines_cleared = BOARD_TOTAL_HEIGHT - len(remaining_rows)
     cleared_board = [[0] * BOARD_WIDTH for _ in range(lines_cleared)] + remaining_rows
+    
     return PlacementResult(
         cleared_board=cleared_board,
         lines_cleared=lines_cleared,
@@ -161,12 +172,16 @@ def legal_placements(
     board: list[list[int]], piece: CurrentPiece
 ) -> dict[int, PlacementResult]:
     """Simulate every legal action once and retain its placement result."""
+
     placements: dict[int, PlacementResult] = {}
+
     for rotation in valid_rotation_indices(piece.type):
         for column in range(BOARD_WIDTH):
+
             result = _simulate_placement(board, piece, rotation, column)
             if result is not None:
                 placements[rotation * BOARD_WIDTH + column] = result
+
     return placements
 
 
@@ -180,9 +195,37 @@ def legal_action_mask(placements: dict[int, PlacementResult]) -> list[bool]:
     return mask
 
 
+def board_potential(board: list[list[int]]) -> float:
+    """Shaping potential Phi(s): the heuristic score of a board, excluding lines."""
+    return heuristics.evaluate_board(board, lines_cleared=0)
+
+
 class TetrisEnv:
-    def __init__(self):
+    def __init__(
+        self,
+        reward_shaping: bool = False,
+        shaping_scale: float = 1.0,
+        gamma: float = 0.99,
+    ):
+        """Create an environment.
+
+        When reward_shaping is enabled, each step adds the potential-based
+        shaping term based on the heuristic board score.
+        """
+        self.reward_shaping = reward_shaping
+        self.shaping_scale = shaping_scale
+        self.gamma = gamma
         self.reset()
+
+    @staticmethod
+    def make_piece(piece_type: str) -> CurrentPiece:
+        shape = TETROMINOES[piece_type]["shape"]
+        return CurrentPiece(
+            type=piece_type,
+            shape=[row[:] for row in shape],
+            x=(BOARD_WIDTH - len(shape[0])) // 2,
+            y=0,
+        )
 
     def _get_random_piece(self) -> CurrentPiece:
         piece_type = random.choice(list(TETROMINOES))
@@ -257,6 +300,7 @@ class TetrisEnv:
                 info={"lines_cleared": 0, "reason": "spawn_collision"},
             )
 
+        previous_board = self.board
         self.board = result.cleared_board
         self.current_piece = self.next_piece
         self.next_piece = self._get_random_piece()
@@ -270,7 +314,17 @@ class TetrisEnv:
             self.current_piece.y,
         )
         
-        reward = TERMINAL_PENALTY if self.done else SURVIVAL_REWARD
+        base_reward = TERMINAL_PENALTY if self.done else SURVIVAL_REWARD
+        shaping_bonus = 0.0
+        if self.reward_shaping:
+            # Phi is evaluated on the actual terminal board too (rather than 0),
+            # so dying on a bad board is not offset by a large positive bonus.
+            shaping_bonus = self.shaping_scale * (
+                self.gamma * board_potential(self.board)
+                - board_potential(previous_board)
+            )
+        reward = base_reward + shaping_bonus + (result.lines_cleared * 10)
+        
 
         return StepResult(
             board=self.board,
@@ -279,6 +333,8 @@ class TetrisEnv:
             info={
                 "lines_cleared": result.lines_cleared,
                 "reward": reward,
+                "base_reward": base_reward,
+                "shaping_bonus": shaping_bonus,
                 "episode_score": current_step,
             },
         )

@@ -6,6 +6,7 @@ import {
   getRandomPiece,
   checkCollision,
   rotateMatrix,
+  trimShape,
   mergePieceToGrid,
   clearLines,
   calculateScore,
@@ -28,6 +29,7 @@ export function useTetrisGame() {
   const [isPaused, setIsPaused] = useState<boolean>(false);
   const [mode, setMode] = useState<"user" | "ai">("user");
   const [tickRate, setTickRate] = useState<number>(500);
+  const [aiError, setAiError] = useState<string | null>(null);
 
   const gridRef = useRef(grid);
   gridRef.current = grid;
@@ -66,6 +68,7 @@ export function useTetrisGame() {
     setGameOver(false);
     setIsPaused(false);
     setGameStarted(true);
+    setAiError(null);
     nextPieceRef.current = getRandomPiece();
     spawnPiece(emptyGrid);
 
@@ -235,31 +238,8 @@ export function useTetrisGame() {
         body: JSON.stringify(payload),
       });
 
-      // if (response.ok) {
-      //   const data = await response.json();
-      //   switch (data.action) {
-      //     case "left":
-      //       movePiece(-1, 0);
-      //       break;
-      //     case "right":
-      //       movePiece(1, 0);
-      //       break;
-      //     case "rotate":
-      //       rotatePiece();
-      //       break;
-      //     case "drop":
-      //       dropPiece();
-      //       break;
-      //     default:
-      //       dropPiece();
-      //       break;
-      //   }
-      // } else {
-      //   dropPiece();
-      // }
-
       if (!response.ok) {
-        dropPiece();
+        setAiError(`AI request failed (HTTP ${response.status}).`);
         return;
       }
 
@@ -269,7 +249,7 @@ export function useTetrisGame() {
         !Number.isInteger(data.rotation) ||
         !Number.isInteger(data.column)
       ) {
-        dropPiece();
+        setAiError(`AI returned no valid placement (action: ${data.action ?? "missing"}).`);
         return;
       }
 
@@ -285,17 +265,21 @@ export function useTetrisGame() {
       for (let i = 0; i < rotation; i++) {
         targetShape = rotateMatrix(targetShape);
       }
+      targetShape = trimShape(targetShape);
 
       const snappedPiece: Piece = {
         ...pieceAtRequest,
         shape: targetShape,
         x: column,
+        y: 0,
       };
 
       if (checkCollision(gridRef.current, snappedPiece, 0, 0)) {
-        setGameOver(true);
+        setAiError(`AI returned an illegal placement (rotation ${rotation}, column ${column}).`);
         return;
       }
+
+      setAiError(null);
 
       // Find where to place the snapped piece on the grid before dropping it
       let dy = 0;
@@ -322,11 +306,11 @@ export function useTetrisGame() {
 
       spawnPiece(newGrid);
     } catch (err) {
-      dropPiece();
+      setAiError(err instanceof Error ? `AI request failed: ${err.message}` : "AI request failed.");
     } finally {
       aiStepInFlightRef.current = false;
     }
-  }, [backendUrl, gameStarted, isPaused, movePiece, rotatePiece, dropPiece]);
+  }, [backendUrl, gameStarted, isPaused, spawnPiece]);
 
   // Game loop interval
   useEffect(() => {
@@ -387,6 +371,7 @@ export function useTetrisGame() {
     mode,
     setMode,
     tickRate,
+    aiError,
     setTickRate,
     startGame,
     togglePause,

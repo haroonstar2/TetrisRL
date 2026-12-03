@@ -3,6 +3,7 @@ import {
   createEmptyGrid,
   checkCollision,
   rotateMatrix,
+  trimShape,
   mergePieceToGrid,
   clearLines,
   calculateScore,
@@ -71,6 +72,18 @@ describe('Tetris Logic Unit Tests', () => {
       [3, 1],
       [4, 2],
     ]);
+  });
+
+  it('trims rotated I pieces so action columns match occupied board columns', () => {
+    const shape = [
+      [0, 0, 0, 0],
+      [1, 1, 1, 1],
+      [0, 0, 0, 0],
+      [0, 0, 0, 0],
+    ];
+    const vertical = trimShape(rotateMatrix(shape));
+    expect(vertical).toEqual([[1], [1], [1], [1]]);
+    expect(checkCollision(createEmptyGrid(), { type: 'I', shape: vertical, x: 9, y: 0 })).toBe(false);
   });
 
   it('mergePieceToGrid correctly overlays piece onto grid', () => {

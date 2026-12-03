@@ -21,10 +21,12 @@ from models import (
     STATE_FEATURES,
     AgentState,
     TetrisMLP,
+    TetrisGridCNN,
     encode_state,
     encode_state_tensor,
 )
 from replay_buffer import ReplayBuffer
+from heuristics import iter_heuristic_transitions
 from schemas import BOARD_WIDTH
 
 
@@ -37,6 +39,7 @@ def get_random_action(
     state: AgentState,
     legal_actions: list[int] | None = None,
 ) -> tuple[str, int, int]:
+    
     if legal_actions is None:
         legal_actions = legal_action_indices(state[0], state[1])
     if not legal_actions:
@@ -51,6 +54,7 @@ def get_best_action(
     encoded_state: torch.Tensor | None = None,
 ) -> tuple[str, int, int]:
     """Choose the highest-valued legal rotation/column action."""
+    
     if legal_actions is None:
         legal_actions = legal_action_indices(state[0], state[1])
     if not legal_actions:
@@ -69,6 +73,7 @@ def get_best_action(
         masked_q_values = torch.full_like(q_values, float("-inf"))
         masked_q_values[legal_actions] = q_values[legal_actions]
         action_index = int(masked_q_values.argmax().item())
+
     return decode_action(action_index)
 
 
@@ -81,6 +86,7 @@ def compute_loss(
 ) -> torch.Tensor:
     """Compute vectorized Bellman loss using cached next-action masks."""
     del device  # The replay buffer has already placed the tensors on the device.
+    
     (
         state_tensors,
         next_state_tensors,
@@ -97,20 +103,25 @@ def compute_loss(
     )
 
     with torch.no_grad():
-        next_q_values = target_model(next_state_tensors)
-        masked_next_q_values = next_q_values.masked_fill(
+        online_next_q_values = model(next_state_tensors)
+        masked_online_next_q = online_next_q_values.masked_fill(
             ~next_legal_masks, float("-inf")
         )
         has_legal_action = next_legal_masks.any(dim=1)
-        max_next_q_values = masked_next_q_values.max(dim=1).values
-        max_next_q_values = torch.where(
-            done_tensors | ~has_legal_action,
-            torch.zeros_like(max_next_q_values),
-            max_next_q_values,
-        )
-        target_q_values = reward_tensors + gamma * max_next_q_values
+        best_next_actions = masked_online_next_q.argmax(dim=1)
 
-    return nn.MSELoss()(selected_q_values, target_q_values)
+        target_next_q_values = target_model(next_state_tensors)
+        selected_next_q_values = target_next_q_values.gather(
+            1, best_next_actions.unsqueeze(1)
+        ).squeeze(1)
+        selected_next_q_values = torch.where(
+            done_tensors | ~has_legal_action,
+            torch.zeros_like(selected_next_q_values),
+            selected_next_q_values,
+        )
+        target_q_values = reward_tensors + gamma * selected_next_q_values
+
+    return nn.SmoothL1Loss()(selected_q_values, target_q_values)
 
 
 def _save_weights(model: nn.Module, checkpoint_path: Path) -> None:
@@ -125,14 +136,23 @@ def train_tetris_agent(
     initial_checkpoint_path: Path | None = None,
     max_steps_per_episode: int = 5_000,
     epsilon_min: float = 0.01,
-    epsilon_decay: float = 0.9995,
+    epsilon_decay: float = 0.99995,
     replay_capacity: int = 50_000,
     learning_starts: int = 5_000,
     train_frequency: int = 4,
     checkpoint_every: int = 250,
     log_every: int = 25,
+    reward_shaping: bool = False, # Adds reward based on heuristic function 
+    shaping_scale: float = 1.0, # Controls how strong the rward is from heuristic
+    heuristic_data_dir: Path | str | None = None, # Loads preplayed games using heuristic data
 ) -> tuple[nn.Module, dict[str, list[float]]]:
-    """Train the DQN and save periodic, interrupt-safe model checkpoints."""
+    """Train the DQN and save periodic model checkpoints.
+
+    reward_shaping: add potential-based shaping from the heuristic board score.
+    heuristic_data_dir: folder of saved heuristic games (see
+        ``heuristics.play_heuristic_agent``) to preload into the replay buffer.
+        If None, the replay buffer starts empty.
+    """
     if not 0.0 <= epsilon_min <= 1.0:
         raise ValueError("epsilon_min must be between 0 and 1")
     if not 0.0 < epsilon_decay <= 1.0:
@@ -156,16 +176,21 @@ def train_tetris_agent(
         f"  Checkpoint Every: {checkpoint_every} episodes\n"
         f"  Max Steps per Episode: {max_steps_per_episode}\n"
         f"  Epsilon Min: {epsilon_min}\n"
-        f"  Epsilon Decay: {epsilon_decay}"
+        f"  Epsilon Decay: {epsilon_decay}\n"
+        f"  Reward Shaping: {reward_shaping} (scale={shaping_scale})\n"
+        f"  Heuristic Data: {heuristic_data_dir}"
     )
 
-    model = TetrisMLP().to(device)
+    # model = TetrisMLP().to(device)
+    model = TetrisGridCNN().to(device)
+
     if initial_checkpoint_path is not None:
         model.load_state_dict(
             torch.load(initial_checkpoint_path, map_location=device, weights_only=True)
         )
 
-    target_model = TetrisMLP().to(device)
+    # target_model = TetrisMLP().to(device)
+    target_model = TetrisGridCNN().to(device)
     target_model.load_state_dict(model.state_dict())
     target_model.eval()
 
@@ -178,6 +203,23 @@ def train_tetris_agent(
 
     gamma = 0.99
     target_update_steps = 1_000
+
+    if heuristic_data_dir is not None:
+        loaded = 0
+        for transition in iter_heuristic_transitions(
+            Path(heuristic_data_dir),
+            reward_shaping=reward_shaping,
+            shaping_scale=shaping_scale,
+            gamma=gamma,
+        ):
+            memory.push(transition)
+            loaded += 1
+        print(f"Preloaded {loaded} heuristic transitions into the replay buffer.")
+        if loaded > replay_capacity:
+            print(
+                f"  Warning: only the last {replay_capacity} were kept "
+                "(replay_capacity is smaller than the dataset)."
+            )
     epsilon = 1.0
     environment_steps = 0
     optimization_steps = 0
@@ -193,7 +235,9 @@ def train_tetris_agent(
     print("Starting training loop...")
     try:
         for episode in range(episodes):
-            env = TetrisEnv()
+            env = TetrisEnv(
+                reward_shaping=reward_shaping, shaping_scale=shaping_scale, gamma=gamma
+            )
             state = env.reset()
             env.current_piece = env._get_random_piece()
             env.next_piece = env._get_random_piece()
@@ -313,4 +357,13 @@ def train_tetris_agent(
 
 
 if __name__ == "__main__":
-    train_tetris_agent()
+    # train_tetris_agent()
+
+    train_tetris_agent(
+        checkpoint_path=Path("models/dueling_cnn_ddqn.pth"),
+        epsilon_decay=0.9995,
+        reward_shaping=True,
+        shaping_scale=0.5,
+        replay_capacity=500_000,
+        heuristic_data_dir="C:\\Users\\haroo\\Documents\\CS Work\\TetrisRL\\apps\\rl-app\\heuristic_game_data\\run_20261202_154330",
+    )

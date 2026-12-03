@@ -2,7 +2,7 @@ import torch
 from pathlib import Path
 from fastapi import FastAPI
 from schemas import GameState, ActionResponse
-from models import TetrisMLP
+from models import TetrisGridCNN, TetrisMLP
 from train import get_best_action
 
 # uvicorn main:app --host 0.0.0.0 --port 8000
@@ -10,9 +10,13 @@ from train import get_best_action
 app = FastAPI(title="Tetris RL Skeleton Service")
 
 # Load trained weights once on startup
-model = TetrisMLP()
-checkpoint_path = Path(__file__).resolve().parent / "models" / "tetris_checkpoint.pth"
+# model = TetrisMLP()
+model = TetrisGridCNN()
+
+# checkpoint_path = Path(__file__).resolve().parent / "models" / "tetris_checkpoint.pth"
 # checkpoint_path = Path(__file__).resolve().parent / "models" / "die_quickly_model"
+checkpoint_path = Path(__file__).resolve().parent / "models" / "tetris_bc_checkpoint.pth"
+
 if checkpoint_path.exists():
     try:
         model.load_state_dict(

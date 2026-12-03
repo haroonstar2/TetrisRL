@@ -13,7 +13,7 @@ from env import (
     legal_action_mask,
     legal_placements,
 )
-from models import STATE_FEATURES, TetrisMLP, encode_state, encode_state_tensor
+from models import STATE_FEATURES, TetrisGridCNN, TetrisMLP, encode_state, encode_state_tensor
 from replay_buffer import ReplayBuffer
 from schemas import BOARD_WIDTH, CurrentPiece
 from train import compute_loss, get_best_action, get_random_action, train_tetris_agent
@@ -111,7 +111,8 @@ def test_loss_trains_selected_action_with_cached_terminal_mask():
     target_model = ConstantValueNetwork()
 
     initial_loss = compute_loss(batch, model, target_model, 0.9)
-    assert torch.isclose(initial_loss, torch.tensor(1.0))
+    # SmoothL1Loss(beta=1.0) at |error| = 1.0 equals 0.5 * 1.0^2 = 0.5
+    assert torch.isclose(initial_loss, torch.tensor(0.5))
 
     with torch.no_grad():
         model.value.fill_(1.0)
@@ -237,4 +238,51 @@ def test_one_episode_training_saves_compatible_checkpoint(tmp_path):
     assert checkpoint.exists()
     assert len(history["episode_score"]) == 1
     state_dict = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    assert state_dict["layers.4.weight"].shape == (40, 64)
+    loaded = TetrisGridCNN()
+    loaded.load_state_dict(state_dict)
+
+
+def test_tetris_grid_cnn_dueling_shapes_and_gradients():
+    model = TetrisGridCNN()
+    inputs = torch.zeros((3, STATE_FEATURES), dtype=torch.float32)
+    outputs = model(inputs)
+
+    assert outputs.shape == (3, 40)
+    outputs.sum().backward()
+    assert model.value_head[0].weight.grad is not None
+    assert model.advantage_head.weight.grad is not None
+
+
+def test_double_dqn_uses_online_action_selection_and_target_evaluation():
+    class FixedQNetwork(nn.Module):
+        def __init__(self, values: list[float]):
+            super().__init__()
+            self.q = nn.Parameter(torch.tensor(values, dtype=torch.float32))
+
+        def forward(self, inputs: torch.Tensor) -> torch.Tensor:
+            return self.q.unsqueeze(0).expand(inputs.size(0), -1)
+
+    online_vals = [0.0] * 40
+    online_vals[2] = 10.0  # online network prefers action 2
+    online_vals[5] = 1.0
+
+    target_vals = [0.0] * 40
+    target_vals[2] = 3.0   # target values action 2 at 3.0
+    target_vals[5] = 9.0   # target values action 5 higher, but online won't pick it
+
+    model = FixedQNetwork(online_vals)
+    target_model = FixedQNetwork(target_vals)
+
+    state = torch.zeros(STATE_FEATURES, dtype=torch.uint8)
+    next_mask = torch.zeros(40, dtype=torch.bool)
+    next_mask[2] = True
+    next_mask[5] = True
+
+    memory = ReplayBuffer(capacity=1, state_features=STATE_FEATURES)
+    # Action 0 has online Q = 0.0; reward = 1.0; gamma = 0.5 -> Double DQN target = 1.0 + 0.5 * 3.0 = 2.5
+    memory.push((state, state, 1.0, 0, False, next_mask))
+    batch = memory.sample(1)
+
+    loss = compute_loss(batch, model, target_model, gamma=0.5)
+    expected = nn.SmoothL1Loss()(torch.tensor([0.0]), torch.tensor([2.5]))
+    assert torch.isclose(loss, expected)

@@ -53,3 +53,21 @@ Competitive match data is not plug-and-play here. Modern players use hold,
 wall kicks, T-spins, and movement paths that this final-placement action space
 cannot represent. Filter such data to reachable final placements, or implement
 those mechanics before training on it.
+
+## Meta-T reconstruction
+
+The Meta-T `eps_15.tsv` episode log can be converted without inventing board
+cells. The converter starts each recorded game from an empty 20x10 playfield,
+uses the logged `curr_zoid`, `zoid_rot`, and `zoid_col`, then checks the
+simulated result against the recorded line-clear, height, hole, difference, and
+occupied-cell features. It writes only exact matches; ambiguous or incompatible
+episodes are counted and excluded.
+
+```powershell
+cd apps/rl-app
+python metat.py path/to/eps_15.tsv data/metat_verified.json
+python demonstrations.py data/metat_verified.json --epochs 20
+```
+
+The replay conversion is CPU-bound. PyTorch training will use CUDA automatically
+when a compatible GPU installation is available.
